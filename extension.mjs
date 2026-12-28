@@ -14,6 +14,8 @@ const NEGATIVE_PAYLOADS = [
   { label: 'empty_array', body: '[]' },
   { label: 'empty_object', body: '{}' },
   { label: 'proto_key', body: '{"__proto__":1}' },
+  { label: 'oversized_kb', body: JSON.stringify({ padding: 'x'.repeat(65536) }) },
+  { label: 'non_json_string', body: 'just_plain_text' },
 ];
 
 async function probeWithCurl(url, method = 'GET', body = null) {
@@ -49,7 +51,7 @@ export async function runFuzz(baseUrl) {
   if (postRoot.status >= 500) crashes5xx++;
   results.push({ check: 'POST / (malformed_json)', status: postRoot.status });
 
-  // 3. Check openapi.json for POST routes
+  // 3. Check openapi.json for POST / PUT / PATCH / DELETE routes
   try {
     const { stdout: specText } = await execFileAsync('curl', ['-sS', '--max-time', '10', `${base}/openapi.json`]);
     const spec = JSON.parse(specText);
@@ -58,11 +60,12 @@ export async function runFuzz(baseUrl) {
         if (['/', '/health', '/SKILL.md', '/openapi.json'].includes(p)) continue;
         if (!methods || typeof methods !== 'object') continue;
         for (const m of Object.keys(methods)) {
-          if (m.toUpperCase() === 'POST') {
+          const verb = m.toUpperCase();
+          if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(verb)) {
             for (const tc of NEGATIVE_PAYLOADS) {
-              const r = await probeWithCurl(`${base}${p}`, 'POST', tc.body);
+              const r = await probeWithCurl(`${base}${p}`, verb, tc.body);
               if (r.status >= 500) crashes5xx++;
-              results.push({ check: `POST ${p} (${tc.label})`, status: r.status });
+              results.push({ check: `${verb} ${p} (${tc.label})`, status: r.status });
             }
           }
         }
@@ -82,7 +85,7 @@ export async function runFuzz(baseUrl) {
 export default function (pi) {
   pi.registerTool({
     name: 'fuzz_target_sla',
-    description: 'Hostile-fuzz an edge API target using blade-sla-fuzzer (OpenAPI discovery + negative payloads: null, malformed JSON, empty array/object, proto_key). Proves zero-500 fail-closed compliance.',
+    description: 'Hostile-fuzz an edge API target using blade-sla-fuzzer (OpenAPI discovery + negative payloads: null, malformed JSON, empty array/object, proto_key, oversized 413, plain text). Proves zero-500 fail-closed compliance.',
     parameters: {
       type: 'object',
       properties: {
