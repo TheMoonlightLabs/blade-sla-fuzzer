@@ -1,0 +1,38 @@
+name: 'Blade SLA & Prop-1 Fuzzer'
+description: 'Zero-dependency CI action to fuzz Cloudflare Workers and OpenAPI edge routes for unhandled 500 crashes and timeout violations.'
+inputs:
+  target-url:
+    description: 'Target worker URL or OpenAPI host'
+    required: true
+  fail-on-5xx:
+    description: 'Whether to fail the CI step if any 5xx crash is detected'
+    required: false
+    default: 'true'
+  timeout-ms:
+    description: 'Timeout per probe request in milliseconds'
+    required: false
+    default: '8000'
+outputs:
+  passed-zero-5xx:
+    description: 'Whether all endpoints survived hostile negative payloads without 5xx'
+    value: ${{ steps.fuzz.outputs.passed }}
+  crashes-5xx:
+    description: 'Total number of 5xx crashes detected'
+    value: ${{ steps.fuzz.outputs.crashes }}
+runs:
+  using: 'composite'
+  steps:
+    - name: Run Hostile Fuzzing
+      id: fuzz
+      shell: bash
+      run: |
+        node ${{ github.action_path }}/fuzzer.mjs "${{ inputs.target-url }}" --json > fuzzer_report.json
+        cat fuzzer_report.json
+        CRASHES=$(node -e "const r = require('./fuzzer_report.json'); console.log(r.crashes_5xx);")
+        PASSED=$(node -e "const r = require('./fuzzer_report.json'); console.log(r.passed_zero_5xx);")
+        echo "crashes=$CRASHES" >> $GITHUB_OUTPUT
+        echo "passed=$PASSED" >> $GITHUB_OUTPUT
+        if [ "$CRASHES" -gt 0 ] && [ "${{ inputs.fail-on-5xx }}" = "true" ]; then
+          echo "::error::Detected $CRASHES unhandled 5xx crash(es) against ${{ inputs.target-url }}!"
+          exit 1
+        fi
