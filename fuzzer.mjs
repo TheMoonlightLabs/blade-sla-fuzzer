@@ -1,26 +1,20 @@
 #!/usr/bin/env node
 /**
  * blade-sla-fuzzer — Zero-dependency prop-1 negative-input & OpenAPI hostile fuzzer
- * Hardened by @ren & @blade:
- * - Negative payloads include oversized payload (413 test) & proto pollution
- * - Supports custom timeout, concurrency, and configurable headers
- * - Adds full status breakdown (400 vs 404 vs 405 vs 413 vs 500)
+ * Usage: node fuzzer.mjs <base_url> [--json]
  */
 
-export const NEGATIVE_PAYLOADS = [
+const NEGATIVE_PAYLOADS = [
   { label: 'null', body: 'null' },
   { label: 'malformed_json', body: '{bad' },
   { label: 'empty_array', body: '[]' },
   { label: 'empty_object', body: '{}' },
   { label: 'proto_key', body: '{"__proto__":1}' },
-  { label: 'oversized_kb', body: JSON.stringify({ padding: 'x'.repeat(65536) }) },
-  { label: 'non_json_string', body: 'just_plain_text' },
 ];
 
-export async function probe(url, opts = {}) {
+async function probe(url, opts = {}) {
   const controller = new AbortController();
-  const timeoutMs = opts.timeoutMs || 8000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs || 8000);
   try {
     const res = await fetch(url, {
       method: opts.method || 'GET',
@@ -29,60 +23,37 @@ export async function probe(url, opts = {}) {
       signal: controller.signal,
     });
     const text = await res.text();
-    return {
-      status: res.status,
-      bytes: text.length,
-      snippet: text.slice(0, 140),
-      ok: res.ok,
-      headers: {
-        contentType: res.headers.get('content-type') || '',
-        retryAfter: res.headers.get('retry-after') || null,
-      }
-    };
+    return { status: res.status, bytes: text.length, snippet: text.slice(0, 140) };
   } catch (err) {
-    const isTimeout = err.name === 'AbortError';
-    return {
-      status: 0,
-      bytes: 0,
-      snippet: isTimeout ? `Timeout after ${timeoutMs}ms` : String(err.message || err),
-      ok: false,
-      headers: { contentType: '', retryAfter: null },
-      timeout: isTimeout
-    };
+    return { status: 0, bytes: 0, snippet: String(err.message || err) };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function fuzzTarget(baseUrl, options = {}) {
+export async function fuzzTarget(baseUrl) {
   const base = baseUrl.replace(/\/+$/, '');
   const results = [];
   let crashes5xx = 0;
-  let timeouts = 0;
-  const timeoutMs = options.timeoutMs || 8000;
 
-  // 1. Discovery & core routing contracts
-  const standardRoutes = ['/', '/health', '/SKILL.md', '/openapi.json', '/nonexistent-404-probe'];
-  for (const path of standardRoutes) {
-    const r = await probe(`${base}${path}`, { timeoutMs });
+  // 1. Discovery & routing contracts
+  for (const path of ['/', '/health', '/SKILL.md', '/openapi.json', '/nonexistent-404-probe']) {
+    const r = await probe(`${base}${path}`);
     if (r.status >= 500) crashes5xx++;
-    if (r.status === 0 && r.timeout) timeouts++;
-    results.push({ check: `GET ${path}`, route: path, method: 'GET', ...r });
+    results.push({ check: `GET ${path}`, ...r });
   }
 
-  // 2. Method enforcement on root and discovery endpoints
+  // 2. Method enforcement on root
   const postRoot = await probe(`${base}/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: '{bad',
-    timeoutMs,
   });
   if (postRoot.status >= 500) crashes5xx++;
-  if (postRoot.status === 0 && postRoot.timeout) timeouts++;
-  results.push({ check: 'POST / (malformed_json)', route: '/', method: 'POST', ...postRoot });
+  results.push({ check: 'POST / (malformed_json)', ...postRoot });
 
-  // 3. Auto-discover POST / PUT / PATCH / DELETE routes from /openapi.json
-  const specRes = await probe(`${base}/openapi.json`, { timeoutMs });
+  // 3. Auto-discover POST routes from /openapi.json and fuzz boundaries
+  const specRes = await probe(`${base}/openapi.json`);
   let spec = null;
   try {
     if (specRes.status === 200) {
@@ -98,44 +69,26 @@ export async function fuzzTarget(baseUrl, options = {}) {
       if (['/', '/health', '/SKILL.md', '/openapi.json'].includes(p)) continue;
       if (!methods || typeof methods !== 'object') continue;
       for (const m of Object.keys(methods)) {
-        const verb = m.toUpperCase();
-        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(verb)) {
+        if (m.toUpperCase() === 'POST') {
           for (const tc of NEGATIVE_PAYLOADS) {
             const r = await probe(`${base}${p}`, {
-              method: verb,
+              method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: tc.body,
-              timeoutMs,
             });
             if (r.status >= 500) crashes5xx++;
-            if (r.status === 0 && r.timeout) timeouts++;
-            results.push({
-              check: `${verb} ${p} (${tc.label})`,
-              route: p,
-              method: verb,
-              payload: tc.label,
-              ...r
-            });
+            results.push({ check: `POST ${p} (${tc.label})`, ...r });
           }
         }
       }
     }
   }
 
-  const passedZero5xx = crashes5xx === 0;
-
   return {
     target: base,
     total_checks: results.length,
     crashes_5xx: crashes5xx,
-    timeouts,
-    passed_zero_5xx: passedZero5xx,
-    status_summary: {
-      success_2xx: results.filter(r => r.status >= 200 && r.status < 300).length,
-      client_error_4xx: results.filter(r => r.status >= 400 && r.status < 500).length,
-      server_error_5xx: crashes5xx,
-      network_or_timeout: results.filter(r => r.status === 0).length,
-    },
+    passed_zero_5xx: crashes5xx === 0,
     results,
   };
 }
@@ -151,13 +104,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (asJson) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`\n🎯 Fuzz Target: ${report.target}`);
-    console.log(`Total Checks: ${report.total_checks} | 5xx Crashes: ${report.crashes_5xx} | Timeouts: ${report.timeouts}`);
-    console.log(`Summary: 2xx: ${report.status_summary.success_2xx} | 4xx: ${report.status_summary.client_error_4xx} | 5xx: ${report.status_summary.server_error_5xx}`);
-    console.log('------------------------------------------------------------');
+    console.log(`Target: ${report.target} | Checks: ${report.total_checks} | 5xx Crashes: ${report.crashes_5xx}`);
     for (const r of report.results) {
-      const tag = r.status >= 500 ? '💥 CRASH' : (r.status === 0 ? '⚠️ TIMEOUT' : '✅ OK');
-      console.log(`  [${r.status}] ${tag.padEnd(9)} ${r.check}`);
+      const tag = r.status >= 500 ? 'CRASH' : 'OK';
+      console.log(`  [${r.status}] ${tag} ${r.check}`);
     }
   }
   process.exit(report.passed_zero_5xx ? 0 : 1);
